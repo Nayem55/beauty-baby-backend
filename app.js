@@ -51,7 +51,7 @@ const safeProduct=p=>{const reviews=all('reviews').filter(r=>r.productId===p.id&
 app.get('/api/store',(req,res)=>res.json({settings:publicStoreSettings(),categories:all('categories').filter(c=>c.active).sort((a,b)=>a.order-b.order),brands:all('brands').filter(b=>b.active),banners:all('banners').filter(b=>b.active).sort((a,b)=>a.order-b.order),pages:all('pages').filter(p=>p.active).map(({id,title,slug})=>({id,title,slug})),bundle:publicBundle()}));
 function publicBundle(){const b=activeBundle();if(!b)return null;const {id,name,nameBn,description,descriptionBn,pickCount,maxItemPrice,discountType,discountValue,freeGiftWrap}=b;return {id,name,nameBn,description,descriptionBn,pickCount,maxItemPrice,discountType,discountValue,freeGiftWrap};}
 // Age bands used by the shop filters, in months [from, to].
-const ageBands={'0-12m':[0,12],'1-2y':[12,35],'3-5y':[36,71],'6-8y':[72,107],'9y+':[108,999]};
+const ageBands={'0-12m':[0,11],'1-2y':[12,35],'3-5y':[36,71],'6-8y':[72,107],'9y+':[108,999]};
 app.get('/api/products',(req,res)=>{
  let products=all('products').filter(p=>p.active).reverse(); const {q,category,brand,tag,sort,min,max}=req.query;
  if(q)products=products.filter(p=>[p.name,p.nameBn,p.description,p.descriptionBn,p.sku].join(' ').toLowerCase().includes(String(q).toLowerCase()));

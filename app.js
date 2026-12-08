@@ -67,7 +67,7 @@ app.get('/api/products',(req,res)=>{
  const total=products.length; const page=Math.max(1,Number(req.query.page)||1);const size=Math.min(100,Math.max(1,Number(req.query.limit)||24));
  res.json({products:products.slice((page-1)*size,page*size).map(safeProduct),total,page,pages:Math.ceil(total/size)});
 });
-app.get('/api/products/:id',(req,res)=>{const p=all('products').find(p=>(p.id===req.params.id||p.slug===req.params.id)&&p.active);if(!p)fail('Product not found.',404);res.json({product:safeProduct(p),reviews:all('reviews').filter(r=>r.productId===p.id&&r.approved).map(({id,name,rating,comment,createdAt})=>({id,name,rating,comment,createdAt}))});});
+app.get('/api/products/:id',(req,res)=>{const p=all('products').find(p=>(p.id===req.params.id||p.slug===req.params.id)&&p.active);if(!p)fail('Product not found.',404);res.json({product:safeProduct(p),reviews:all('reviews').filter(r=>r.productId===p.id&&r.approved).map(({id,name,rating,comment,createdAt,verifiedPurchase,userId})=>({id,name,rating,comment,createdAt,verifiedPurchase:verifiedPurchase??Boolean(userId)}))});});
 app.get('/api/pages/:slug',(req,res)=>{const page=all('pages').find(p=>p.slug===req.params.slug&&p.active);if(!page)fail('Page not found.',404);res.json({page});});
 app.post('/api/auth/register',limit('auth',25),(req,res)=>{const v=z.object({name:z.string().trim().min(2).max(120),email,password}).parse(req.body);if(all('users').some(u=>u.email===v.email))fail('This email is already registered.');const u=put('users',{...v,password:hashPassword(v.password),role:'customer',active:true});session(req,res,u);res.status(201).json({user:publicUser(u)});});
 app.post('/api/auth/login',limit('auth',25),(req,res)=>{const v=z.object({email,password:z.string().min(1).max(128),admin:z.boolean().optional()}).parse(req.body);const u=all('users').find(u=>u.email===v.email);if(!u?.active||!verifyPassword(v.password,u.password)||(v.admin&&u.role==='customer'))fail('Email or password is incorrect.',401);session(req,res,u);res.json({user:publicUser(u)});});
@@ -82,7 +82,24 @@ app.post('/api/checkout/quote',(req,res)=>res.json(quote(cartSchema.parse(req.bo
 app.post('/api/orders',limit('orders',30),async(req,res)=>{const key=z.string().uuid().parse(req.headers['idempotency-key']);const order=createOrder(orderSchema.parse(req.body),req.user,key);await flush();sendOrderConfirmation(order,settings()).catch(error=>console.error('[Email] Beauty & baby confirmation failed:',error.message));res.status(201).json({order:customerOrder(order)});});
 function customerOrder(o){const {adminNotes,userId,couponId,...safe}=o;return safe;}
 app.post('/api/orders/track',limit('track',40),(req,res)=>{const v=z.object({reference:z.string().trim().max(40),phone}).parse(req.body);const normalize=p=>p.replace(/^\+?88/,'');const o=all('orders').find(o=>o.reference===v.reference.toUpperCase()&&normalize(o.customer.phone)===normalize(v.phone));if(!o)fail('No order matches that reference and mobile number.',404);res.json({order:{reference:o.reference,status:o.status,paymentStatus:o.paymentStatus,courier:o.courier,trackingNumber:o.trackingNumber,createdAt:o.createdAt,subtotal:o.subtotal,discount:o.discount,bundleDiscount:o.bundleDiscount||0,giftWrap:Boolean(o.giftWrap),giftBox:Boolean(o.giftBox),giftNote:o.giftNote||'',giftWrapFee:o.giftWrapFee||0,shipping:o.shipping,paymentMethod:o.paymentMethod,total:o.total,items:o.items,history:o.history}});});
-app.post('/api/products/:id/reviews',requireUser,limit('reviews',10),(req,res)=>{const v=z.object({rating:z.number().int().min(1).max(5),comment:z.string().trim().min(10).max(2000)}).parse(req.body);if(!get('products',req.params.id)?.active)fail('Product not found.',404);if(!all('orders').some(o=>o.userId===req.user.id&&o.status==='delivered'&&o.items.some(i=>i.productId===req.params.id)))fail('Reviews are available after your purchase has been delivered.',403);if(all('reviews').some(r=>r.userId===req.user.id&&r.productId===req.params.id))fail('You have already reviewed this product.');put('reviews',{...v,productId:req.params.id,userId:req.user.id,name:req.user.name,approved:false});res.status(201).json({success:true});});
+app.post('/api/products/:id/reviews', limit('reviews',10), (req,res) => {
+ const { rating, comment, displayName } = z.object({
+  rating: z.number().int().min(1).max(5),
+  comment: z.string().trim().min(10).max(2000),
+  displayName: z.string().trim().max(80).optional(),
+ }).parse(req.body);
+ const productId = req.params.id;
+ if (!get('products',productId)?.active) fail('Product not found.',404);
+ const userId = req.user?.id;
+ if (userId && all('reviews').some(r => r.userId === userId && r.productId === productId)) {
+  fail('You have already reviewed this product.');
+ }
+ const verifiedPurchase = Boolean(userId && all('orders').some(order =>
+  order.userId === userId && order.status === 'delivered' && order.items.some(item => item.productId === productId)
+ ));
+ put('reviews',{productId,userId:userId??null,name:displayName||req.user?.name||'',rating,comment,verifiedPurchase,approved:false});
+ res.status(201).json({success:true});
+});
 app.post('/api/newsletter',limit('newsletter',15),(req,res)=>{const v=z.object({email}).parse(req.body);if(!all('newsletter').some(n=>n.email===v.email))put('newsletter',{...v,active:true});res.json({success:true});});
 
 const admin=express.Router();app.use('/api/admin',requireAdmin,admin);
@@ -124,7 +141,10 @@ for(const [kind,schema] of Object.entries(schemas)){
  admin.put('/'+kind+'/:id',(req,res)=>{const old=get(kind,req.params.id);if(!old)fail('Item not found.',404);const v=schema.parse(req.body);validateReferences(kind,v,old.id);const item=put(kind,{...old,...v});audit(req.user,kind+'.updated',item.name||item.title||item.code);res.json({item});});
  admin.delete('/'+kind+'/:id',(req,res)=>{if(!get(kind,req.params.id))fail('Item not found.',404);if(kind==='products'&&all('orders').some(o=>o.items.some(i=>i.productId===req.params.id)))fail('This product has order history. Archive it instead.');if(kind==='categories'&&(all('products').some(p=>p.categoryId===req.params.id||p.subcategoryId===req.params.id)||all('categories').some(c=>c.parentId===req.params.id)))fail('Move the products and subcategories before deleting this category.');if(kind==='brands'&&all('products').some(p=>p.brandId===req.params.id))fail('Move products to another brand first.');remove(kind,req.params.id);audit(req.user,kind+'.deleted',req.params.id);res.json({success:true});});
 }
-app.use('/uploads',express.static(uploads,{maxAge:'30d',immutable:true}));
+app.use('/uploads',express.static(uploads,{
+ maxAge:'30d',immutable:true,
+ setHeaders:res=>res.setHeader('Cross-Origin-Resource-Policy','cross-origin'),
+}));
 app.use('/api',(req,res)=>res.status(404).json({error:'API endpoint not found.'}));
 if(existsSync('dist/index.html')){app.use(express.static('dist'));app.get('/{*path}',(req,res)=>res.sendFile(path.resolve('dist/index.html')));}
 app.use((err,req,res,next)=>{if(err instanceof z.ZodError)return res.status(400).json({error:err.issues.map(i=>(i.path.join('.')?i.path.join('.')+': ':'')+i.message).join('; ')});if(err.code===11000)return res.status(409).json({error:'A record with that email, SKU, code or slug already exists.'});if(err instanceof multer.MulterError)return res.status(400).json({error:'Upload a single image under 8 MB.'});const status=err.status||500;if(status>=500)console.error(err);res.status(status).json({error:status>=500?'Something went wrong. Please try again.':err.message});});

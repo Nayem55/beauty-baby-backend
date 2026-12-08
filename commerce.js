@@ -2,6 +2,19 @@ import { all, get, put, settings, transaction, audit, getIdempotency, putIdempot
 import { fail } from './validation.js';
 import { randomBytes, createHash } from 'node:crypto';
 export const round=n=>Math.round((n+Number.EPSILON)*100)/100;
+// Gift box: the first active rule in the "bundles" collection. A bag qualifies when it holds at least
+// pickCount gift-box toys (products with giftEligible, within maxItemPrice). The box takes the dearest
+// eligible toys so the customer gets the biggest saving. One box per order.
+export const activeBundle=()=>all('bundles').filter(b=>b.active).sort((a,b)=>String(a.createdAt||'').localeCompare(String(b.createdAt||'')))[0]||null;
+export function giftBox(rule,items){
+ const none={available:Boolean(rule),qualifies:false,eligible:0,pickCount:rule?.pickCount||0,discount:0,freeWrap:Boolean(rule?.freeGiftWrap)};
+ if(!rule)return none;
+ const units=items.filter(i=>get('products',i.productId)?.giftEligible&&i.price>0&&(!rule.maxItemPrice||i.price<=rule.maxItemPrice)).flatMap(i=>Array.from({length:i.quantity},()=>i.price)).sort((a,b)=>b-a);
+ if(units.length<rule.pickCount)return {...none,eligible:units.length};
+ const sum=units.slice(0,rule.pickCount).reduce((s,p)=>s+p,0);
+ const discount=rule.discountType==='percent'?Math.floor(sum*Math.min(rule.discountValue,100)/100):rule.discountType==='fixed'?Math.min(Math.floor(rule.discountValue),sum):0;
+ return {...none,qualifies:true,eligible:units.length,discount};
+}
 export function quote(input) {
  const combined=new Map();
  for(const item of input.items) { const key=item.productId+':'+item.variantId+':'+item.selectedImage; const prev=combined.get(key); combined.set(key,{...item,quantity:item.quantity+(prev?.quantity||0)}); }
@@ -16,7 +29,12 @@ export function quote(input) {
  const subtotal=round(items.reduce((s,i)=>s+i.price*i.quantity,0)); let discount=0,coupon=null;
  if(input.couponCode){coupon=all('coupons').find(c=>c.code===input.couponCode.toUpperCase().trim()&&c.active);if(!coupon || (coupon.expiresAt&&Date.parse(coupon.expiresAt)<Date.now()) || (coupon.usageLimit && (coupon.usedCount||0)>=coupon.usageLimit))fail('This coupon is invalid, expired or fully redeemed.');if(subtotal<coupon.minOrder)fail(`This coupon requires a subtotal of ৳${coupon.minOrder}.`);discount=coupon.type==='percent'?subtotal*coupon.value/100:coupon.value;if(coupon.maxDiscount)discount=Math.min(discount,coupon.maxDiscount);discount=round(Math.min(discount,subtotal));}
  const s=settings(); const shipping=s.freeShippingMin>0&&subtotal-discount>=s.freeShippingMin?0:input.zone==='dhaka'?s.insideDhaka:s.outsideDhaka;
- return {items,subtotal,discount,shipping,total:round(subtotal-discount+shipping),couponCode:coupon?.code||'',couponId:coupon?.id||'',zone:input.zone};
+ const bundle=giftBox(activeBundle(),items);
+ const boxApplied=Boolean(input.giftBox&&bundle.qualifies);
+ const bundleDiscount=boxApplied?round(Math.min(bundle.discount,subtotal-discount)):0;
+ const giftWrap=Boolean(input.giftWrap||boxApplied);
+ const giftWrapFee=giftWrap&&!(boxApplied&&bundle.freeWrap)?round(Number(s.giftWrapFee??50)):0;
+ return {items,subtotal,discount,bundleDiscount,giftBox:boxApplied,giftWrap,giftWrapFee,shipping,total:round(subtotal-discount-bundleDiscount+giftWrapFee+shipping),couponCode:coupon?.code||'',couponId:coupon?.id||'',zone:input.zone,bundle};
 }
 export function createOrder(input,user,key) {
  return transaction(()=>{
@@ -25,10 +43,10 @@ export function createOrder(input,user,key) {
  if(previous){if(previous.fingerprint!==fingerprint)fail('This checkout request has changed. Please submit again.',409);return get('orders',previous.orderId);}
  const s=settings(); if(!s[input.paymentMethod+'Enabled'])fail('This payment method is not available.');
  if(input.paymentMethod!=='cod'){if(!/^[a-zA-Z0-9]{6,40}$/.test(input.transactionId)||!/^(?:\+?88)?01[3-9]\d{8}$/.test(input.senderPhone))fail('Enter your transaction ID and a valid sender mobile number.');if(all('orders').some(o=>o.paymentMethod===input.paymentMethod&&o.transactionId.toUpperCase()===input.transactionId.toUpperCase()))fail('This payment transaction has already been submitted.',409);}
- const q=quote(input);
+ const {bundle,...q}=quote(input);
  for(const item of q.items){const p=get('products',item.productId);if(item.variantId)p.variants=p.variants.map(v=>v.id===item.variantId?{...v,stock:v.stock-item.quantity}:v);else p.stock-=item.quantity;put('products',p);}
  if(q.couponId){const c=get('coupons',q.couponId);put('coupons',{...c,usedCount:(c.usedCount||0)+1});}
- const order=put('orders',{...q,reference:'BB-'+randomBytes(5).toString('hex').toUpperCase(),customer:input.customer,userId:user?.id||null,paymentMethod:input.paymentMethod,transactionId:input.transactionId,senderPhone:input.senderPhone,paymentStatus:input.paymentMethod==='cod'?'unpaid':'pending_verification',status:'pending',trackingNumber:'',courier:'',adminNotes:'',history:[{status:'pending',at:new Date().toISOString(),note:'Order placed'}]});
+ const order=put('orders',{...q,reference:'BB-'+randomBytes(5).toString('hex').toUpperCase(),customer:input.customer,userId:user?.id||null,paymentMethod:input.paymentMethod,transactionId:input.transactionId,senderPhone:input.senderPhone,giftNote:q.giftWrap?input.giftNote:'',paymentStatus:input.paymentMethod==='cod'?'unpaid':'pending_verification',status:'pending',trackingNumber:'',courier:'',adminNotes:'',history:[{status:'pending',at:new Date().toISOString(),note:'Order placed'}]});
  putIdempotency(key,fingerprint,order.id);
  audit(user,'order.created',order.reference);return order;
  });

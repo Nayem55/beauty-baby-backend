@@ -11,7 +11,7 @@ import { all, get, put, remove, transaction, uid, audit, settings, flush, delete
 import { seed } from './seed.js';
 import { identify, requireUser, requireAdmin, ownerOnly, limit, hashPassword, verifyPassword, session, publicUser } from './auth.js';
 import { schemas, settingsSchema, email, password, phone, cartSchema, orderSchema, fail } from './validation.js';
-import { quote, createOrder, updateOrder, allowedTransitions } from './commerce.js';
+import { quote, createOrder, updateOrder, allowedTransitions, activeBundle } from './commerce.js';
 
 const optimizeCloudinaryImage = async (buffer) => {
  const levels=[[1000,76],[900,66],[800,60],[700,55],[600,50],[480,45]];let output;
@@ -32,7 +32,7 @@ const publicStoreSettings=()=>{const value=hideCloudinaryCredentials({...setting
 const adminStoreSettings=()=>{const value=hideCloudinaryCredentials({...settings()});const emailSettings=value.emailSettings||{};value.emailSettings={...emailSettings,smtpUser:emailSettings.smtpUser||process.env.GMAIL_USER||process.env.SMTP_USER||'',smtpPassword:decryptEmailSecret(emailSettings.smtpPassword),credentialsConfigured:Boolean(emailSettings.smtpPassword||process.env.GMAIL_APP_PASSWORD||process.env.SMTP_PASSWORD)};return value;};
 const uploads=path.resolve(process.env.UPLOAD_DIR||'uploads'); mkdirSync(uploads,{recursive:true});
 app.disable('x-powered-by');
-app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],scriptSrc:["'self'",'https://www.googletagmanager.com','https://connect.facebook.net'],styleSrc:["'self'","'unsafe-inline'"],imgSrc:["'self'",'data:','https:','http:'],connectSrc:["'self'",'https://www.google-analytics.com','https://analytics.google.com','https://www.facebook.com'],upgradeInsecureRequests:process.env.NODE_ENV==='production'?[]:null}},crossOriginEmbedderPolicy:false}));
+app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],scriptSrc:["'self'",'https://www.googletagmanager.com','https://connect.facebook.net'],styleSrc:["'self'","'unsafe-inline'",'https://fonts.googleapis.com'],fontSrc:["'self'",'https://fonts.gstatic.com'],imgSrc:["'self'",'data:','https:','http:'],connectSrc:["'self'",'https://www.google-analytics.com','https://analytics.google.com','https://www.facebook.com'],upgradeInsecureRequests:process.env.NODE_ENV==='production'?[]:null}},crossOriginEmbedderPolicy:false}));
 const allowedOrigins=()=>new Set((process.env.APP_ORIGINS||process.env.APP_ORIGIN||'http://localhost:1008').split(',').map(origin=>origin.trim()).filter(Boolean));
 app.use((req,res,next)=>{const origin=req.headers.origin;const allowed=process.env.NODE_ENV!=='production'||!origin||allowedOrigins().has(origin);if(origin&&allowed){res.set('Access-Control-Allow-Origin',origin);res.set('Access-Control-Allow-Credentials','true');res.set('Access-Control-Allow-Headers','Content-Type, Idempotency-Key');res.set('Access-Control-Allow-Methods','GET,POST,PUT,PATCH,DELETE,OPTIONS');res.vary('Origin');}if(req.method==='OPTIONS')return res.sendStatus(204);next();});
 app.use(express.json({limit:'2mb'}));
@@ -48,14 +48,22 @@ app.use('/api',(req,res,next)=>{
 app.use('/api',identify);
 app.get('/api/health',(req,res)=>res.json({status:'ok',store:'Beauty & baby',database:'connected'}));
 const safeProduct=p=>{const reviews=all('reviews').filter(r=>r.productId===p.id&&r.approved);return {...p,rating:reviews.length?Number((reviews.reduce((s,r)=>s+r.rating,0)/reviews.length).toFixed(1)):null,reviewCount:reviews.length};};
-app.get('/api/store',(req,res)=>res.json({settings:publicStoreSettings(),categories:all('categories').filter(c=>c.active).sort((a,b)=>a.order-b.order),brands:all('brands').filter(b=>b.active),banners:all('banners').filter(b=>b.active).sort((a,b)=>a.order-b.order),pages:all('pages').filter(p=>p.active).map(({id,title,slug})=>({id,title,slug}))}));
+app.get('/api/store',(req,res)=>res.json({settings:publicStoreSettings(),categories:all('categories').filter(c=>c.active).sort((a,b)=>a.order-b.order),brands:all('brands').filter(b=>b.active),banners:all('banners').filter(b=>b.active).sort((a,b)=>a.order-b.order),pages:all('pages').filter(p=>p.active).map(({id,title,slug})=>({id,title,slug})),bundle:publicBundle()}));
+function publicBundle(){const b=activeBundle();if(!b)return null;const {id,name,nameBn,description,descriptionBn,pickCount,maxItemPrice,discountType,discountValue,freeGiftWrap}=b;return {id,name,nameBn,description,descriptionBn,pickCount,maxItemPrice,discountType,discountValue,freeGiftWrap};}
+// Age bands used by the shop filters, in months [from, to].
+const ageBands={'0-12m':[0,12],'1-2y':[12,35],'3-5y':[36,71],'6-8y':[72,107],'9y+':[108,999]};
 app.get('/api/products',(req,res)=>{
  let products=all('products').filter(p=>p.active).reverse(); const {q,category,brand,tag,sort,min,max}=req.query;
- if(q)products=products.filter(p=>(p.name+' '+p.description+' '+p.sku).toLowerCase().includes(String(q).toLowerCase()));
+ if(q)products=products.filter(p=>[p.name,p.nameBn,p.description,p.descriptionBn,p.sku].join(' ').toLowerCase().includes(String(q).toLowerCase()));
+ const stockOf=p=>p.variants?.length?p.variants.reduce((s,v)=>s+v.stock,0):p.stock;
+ if(req.query.sale)products=products.filter(p=>p.comparePrice>p.price);
+ if(req.query.instock)products=products.filter(p=>stockOf(p)>0);
+ if(req.query.gift)products=products.filter(p=>p.giftEligible);
+ if(req.query.age){const band=ageBands[req.query.age];if(band)products=products.filter(p=>(p.ageMin||p.ageMax)&&(p.ageMin||0)<=band[1]&&(p.ageMax||999)>=band[0]);}
  if(category){const cat=all('categories').find(c=>c.id===category||c.slug===category);products=products.filter(p=>cat&&(p.categoryId===cat.id||p.subcategoryId===cat.id));}
  if(brand)products=products.filter(p=>p.brandId===brand);if(tag)products=products.filter(p=>p.tag===tag);
  if(min)products=products.filter(p=>p.price>=Number(min));if(max)products=products.filter(p=>p.price<=Number(max));
- if(sort==='price-asc')products.sort((a,b)=>a.price-b.price);if(sort==='price-desc')products.sort((a,b)=>b.price-a.price);if(sort==='newest')products.sort((a,b)=>b.createdAt.localeCompare(a.createdAt));if(sort==='name')products.sort((a,b)=>a.name.localeCompare(b.name));
+ if(sort==='price-asc')products.sort((a,b)=>a.price-b.price);if(sort==='price-desc')products.sort((a,b)=>b.price-a.price);if(sort==='newest')products.sort((a,b)=>b.createdAt.localeCompare(a.createdAt));if(sort==='name')products.sort((a,b)=>a.name.localeCompare(b.name));if(sort==='saving')products.sort((a,b)=>(b.comparePrice>b.price?1-b.price/b.comparePrice:0)-(a.comparePrice>a.price?1-a.price/a.comparePrice:0));
  const total=products.length; const page=Math.max(1,Number(req.query.page)||1);const size=Math.min(100,Math.max(1,Number(req.query.limit)||24));
  res.json({products:products.slice((page-1)*size,page*size).map(safeProduct),total,page,pages:Math.ceil(total/size)});
 });
@@ -73,7 +81,7 @@ app.put('/api/account/wishlist',requireUser,(req,res)=>{const {ids}=z.object({id
 app.post('/api/checkout/quote',(req,res)=>res.json(quote(cartSchema.parse(req.body))));
 app.post('/api/orders',limit('orders',30),async(req,res)=>{const key=z.string().uuid().parse(req.headers['idempotency-key']);const order=createOrder(orderSchema.parse(req.body),req.user,key);await flush();sendOrderConfirmation(order,settings()).catch(error=>console.error('[Email] Beauty & baby confirmation failed:',error.message));res.status(201).json({order:customerOrder(order)});});
 function customerOrder(o){const {adminNotes,userId,couponId,...safe}=o;return safe;}
-app.post('/api/orders/track',limit('track',40),(req,res)=>{const v=z.object({reference:z.string().trim().max(40),phone}).parse(req.body);const normalize=p=>p.replace(/^\+?88/,'');const o=all('orders').find(o=>o.reference===v.reference.toUpperCase()&&normalize(o.customer.phone)===normalize(v.phone));if(!o)fail('No order matches that reference and mobile number.',404);res.json({order:{reference:o.reference,status:o.status,paymentStatus:o.paymentStatus,courier:o.courier,trackingNumber:o.trackingNumber,createdAt:o.createdAt,total:o.total,items:o.items,history:o.history}});});
+app.post('/api/orders/track',limit('track',40),(req,res)=>{const v=z.object({reference:z.string().trim().max(40),phone}).parse(req.body);const normalize=p=>p.replace(/^\+?88/,'');const o=all('orders').find(o=>o.reference===v.reference.toUpperCase()&&normalize(o.customer.phone)===normalize(v.phone));if(!o)fail('No order matches that reference and mobile number.',404);res.json({order:{reference:o.reference,status:o.status,paymentStatus:o.paymentStatus,courier:o.courier,trackingNumber:o.trackingNumber,createdAt:o.createdAt,subtotal:o.subtotal,discount:o.discount,bundleDiscount:o.bundleDiscount||0,giftWrap:Boolean(o.giftWrap),giftBox:Boolean(o.giftBox),giftNote:o.giftNote||'',giftWrapFee:o.giftWrapFee||0,shipping:o.shipping,paymentMethod:o.paymentMethod,total:o.total,items:o.items,history:o.history}});});
 app.post('/api/products/:id/reviews',requireUser,limit('reviews',10),(req,res)=>{const v=z.object({rating:z.number().int().min(1).max(5),comment:z.string().trim().min(10).max(2000)}).parse(req.body);if(!get('products',req.params.id)?.active)fail('Product not found.',404);if(!all('orders').some(o=>o.userId===req.user.id&&o.status==='delivered'&&o.items.some(i=>i.productId===req.params.id)))fail('Reviews are available after your purchase has been delivered.',403);if(all('reviews').some(r=>r.userId===req.user.id&&r.productId===req.params.id))fail('You have already reviewed this product.');put('reviews',{...v,productId:req.params.id,userId:req.user.id,name:req.user.name,approved:false});res.status(201).json({success:true});});
 app.post('/api/newsletter',limit('newsletter',15),(req,res)=>{const v=z.object({email}).parse(req.body);if(!all('newsletter').some(n=>n.email===v.email))put('newsletter',{...v,active:true});res.json({success:true});});
 

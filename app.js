@@ -125,8 +125,73 @@ admin.put('/settings',(req,res)=>{const previous=settings();if(req.user.role==='
 admin.get('/staff',ownerOnly,(req,res)=>res.json({items:all('users').filter(u=>u.role!=='customer').map(u=>({...publicUser(u),active:u.active}))}));
 admin.post('/staff',ownerOnly,(req,res)=>{const v=z.object({name:z.string().trim().min(2).max(120),email,password,role:z.enum(['admin','ad_manager','store_manager'])}).parse(req.body);if(all('users').some(u=>u.email===v.email))fail('Email already in use.');const u=put('users',{...v,password:hashPassword(v.password),active:true});audit(req.user,'staff.created',u.email);res.status(201).json({item:publicUser(u)});});
 admin.patch('/staff/:id',ownerOnly,(req,res)=>{const u=get('users',req.params.id);if(!u||u.role==='customer'||u.id===req.user.id)fail('This account cannot be modified.');const v=z.object({active:z.boolean(),role:z.enum(['admin','ad_manager','store_manager'])}).parse(req.body);put('users',{...u,...v});deleteUserSessions(u.id);audit(req.user,'staff.updated',u.email);res.json({success:true});});
-const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:8*1024*1024,files:1}});
-admin.post('/upload',upload.single('file'),async(req,res)=>{if(!req.file)fail('Choose an image.');let output;try{output=await sharp(req.file.buffer,{limitInputPixels:40e6}).rotate().resize(2000,2000,{fit:'inside',withoutEnlargement:true}).webp({quality:85}).toBuffer();}catch{fail('Upload a valid PNG, JPEG, GIF or WebP image under 8 MB.');}const integration=settings()?.integrations?.cloudinary||{};const cloudName=integration.cloudName||process.env.CLOUDINARY_CLOUD_NAME;const apiKey=integration.apiKey||process.env.CLOUDINARY_API_KEY;const apiSecret=integration.apiSecret?decryptEmailSecret(integration.apiSecret):(process.env.CLOUDINARY_API_SECRET||'');const configured=integration.enabled&&cloudName&&apiKey&&apiSecret&&cloudName!=='demo';if(configured){const cloudinaryOutput=await optimizeCloudinaryImage(req.file.buffer);cloudinary.config({cloud_name:cloudName,api_key:apiKey,api_secret:apiSecret});const options={folder:integration.folder||'beauty-baby',resource_type:'image',format:'webp'};if(integration.uploadPreset)options.upload_preset=integration.uploadPreset;const result=await new Promise((resolve,reject)=>{const stream=cloudinary.uploader.upload_stream(options,(error,value)=>error?reject(error):resolve(value));stream.end(cloudinaryOutput);});audit(req.user,'image.uploaded',result.public_id);return res.status(201).json({url:result.secure_url,publicId:result.public_id});}const name=uid()+'.webp';const {writeFile}=await import('node:fs/promises');await writeFile(path.join(uploads,name),output);audit(req.user,'image.uploaded',name);res.status(201).json({url:'/uploads/'+name});});
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024, files: 1 } });
+async function brandingType(bytes) {
+  // Inspect the actual file without decoding it into a new output format.
+  if (bytes.length >= 22 && bytes.readUInt32LE(0) === 65536) {
+    const count = bytes.readUInt16LE(4);
+    const end = 6 + count * 16;
+    if (count && end <= bytes.length) {
+      for (let i = 6; i < end; i += 16) {
+        const offset = bytes.readUInt32LE(i + 12);
+        const size = bytes.readUInt32LE(i + 8);
+        if (!size || offset < end || offset + size > bytes.length) fail('Invalid ICO file.');
+      }
+      return 'image/x-icon';
+    }
+  }
+  const metadata = await sharp(bytes, { limitInputPixels: 40_000_000 }).metadata().catch(() => null);
+  if (!metadata || !['png', 'jpeg', 'webp', 'gif'].includes(metadata.format)) {
+    fail('Choose a PNG, JPEG, WebP, GIF or ICO file.');
+  }
+  return 'image/' + metadata.format;
+}
+
+
+admin.post('/upload', upload.single('file'), async (req, res) => {
+ const { file } = req;
+ if (!file) fail('Choose an image.');
+ const { uploadType } = req.body;
+ const branding = uploadType === 'logo' || uploadType === 'favicon';
+ const banner = uploadType === 'banner';
+ if (!branding && !banner && file.size > 8 * 1024 * 1024) fail('Choose a file up to 8 MB.');
+ let output;
+ let extension = 'webp';
+ if (branding) {
+   const mime = await brandingType(file.buffer);
+   extension = mime === 'image/x-icon' ? 'ico' : mime.split('/')[1];
+   output = file.buffer;
+ } else {
+   const side = banner ? 3840 : 2000;
+   try {
+     output = await sharp(file.buffer, { limitInputPixels: 40e6 }).rotate()
+       .resize(side, side, { fit: 'inside', withoutEnlargement: true })
+       .webp({ quality: banner ? 94 : 85, smartSubsample: banner }).toBuffer();
+   } catch { fail('Upload a valid PNG, JPEG, GIF or WebP image.'); }
+ }
+ // Preserve the exact branding bytes, independent of Cloudinary upload presets.
+ const integration = settings()?.integrations?.cloudinary || {};
+ const cloudName = integration.cloudName || process.env.CLOUDINARY_CLOUD_NAME;
+ const apiKey = integration.apiKey || process.env.CLOUDINARY_API_KEY;
+ const apiSecret = integration.apiSecret ? decryptEmailSecret(integration.apiSecret) : process.env.CLOUDINARY_API_SECRET;
+ if (!branding && integration.enabled && cloudName && apiKey && apiSecret && cloudName !== 'demo') {
+   const cloudinaryOutput = banner ? output : await optimizeCloudinaryImage(file.buffer);
+   cloudinary.config({ cloud_name: cloudName, api_key: apiKey, api_secret: apiSecret });
+   const options = { folder: integration.folder || 'beauty-baby', resource_type: 'image' };
+   if (!banner && integration.uploadPreset) options.upload_preset = integration.uploadPreset;
+   const result = await new Promise((resolve, reject) => {
+     const stream = cloudinary.uploader.upload_stream(options, (error, value) => error ? reject(error) : resolve(value));
+     stream.end(cloudinaryOutput);
+   });
+   audit(req.user, 'image.uploaded', result.public_id);
+   return res.status(201).json({ url: result.secure_url, publicId: result.public_id });
+ }
+ const name = uid() + '.' + extension;
+ const { writeFile } = await import('node:fs/promises');
+ await writeFile(path.join(uploads, name), output);
+ audit(req.user, 'image.uploaded', name);
+ res.status(201).json({ url: '/uploads/' + name });
+});
 function validateReferences(kind,v,id) {
  if(['categories','brands','pages'].includes(kind)&&all(kind).some(r=>r.id!==id&&r.slug===v.slug))fail('This URL slug is already in use.');
  if(kind==='categories'&&v.parentId){const parent=get('categories',v.parentId);if(!parent||parent.parentId||v.parentId===id)fail('Choose a top-level parent category.');if(all('categories').some(c=>c.parentId===id))fail('A category with children cannot become a subcategory.');}
@@ -147,4 +212,4 @@ app.use('/uploads',express.static(uploads,{
 }));
 app.use('/api',(req,res)=>res.status(404).json({error:'API endpoint not found.'}));
 if(existsSync('dist/index.html')){app.use(express.static('dist'));app.get('/{*path}',(req,res)=>res.sendFile(path.resolve('dist/index.html')));}
-app.use((err,req,res,next)=>{if(err instanceof z.ZodError)return res.status(400).json({error:err.issues.map(i=>(i.path.join('.')?i.path.join('.')+': ':'')+i.message).join('; ')});if(err.code===11000)return res.status(409).json({error:'A record with that email, SKU, code or slug already exists.'});if(err instanceof multer.MulterError)return res.status(400).json({error:'Upload a single image under 8 MB.'});const status=err.status||500;if(status>=500)console.error(err);res.status(status).json({error:status>=500?'Something went wrong. Please try again.':err.message});});
+app.use((err,req,res,next)=>{if(err instanceof z.ZodError)return res.status(400).json({error:err.issues.map(i=>(i.path.join('.')?i.path.join('.')+': ':'')+i.message).join('; ')});if(err.code===11000)return res.status(409).json({error:'A record with that email, SKU, code or slug already exists.'});if(err instanceof multer.MulterError)return res.status(400).json({error:'Upload a single image up to 12 MB.'});const status=err.status||500;if(status>=500)console.error(err);res.status(status).json({error:status>=500?'Something went wrong. Please try again.':err.message});});

@@ -11,7 +11,7 @@ export const db = client.db(databaseName);
 export const databasePath = path.resolve(process.env.DATABASE_PATH || 'data/beauty-baby.sqlite');
 export const uid = () => randomUUID();
 
-const systemCollections = new Set(['sessions', 'idempotency', 'rate_limits']);
+const systemCollections = new Set(['sessions', 'idempotency', 'rate_limits', 'mediaImages']);
 const records = new Map();
 const sessions = new Map();
 const idempotency = new Map();

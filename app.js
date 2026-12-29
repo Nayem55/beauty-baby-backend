@@ -2,7 +2,7 @@ import express from 'express';
 import helmet from 'helmet';
 import multer from 'multer';
 import sharp from 'sharp';
-import { v2 as cloudinary } from 'cloudinary';
+import { storeMedia, serveMedia } from './media.js';
 import path from 'node:path';
 import { mkdirSync, existsSync } from 'node:fs';
 import { z } from 'zod';
@@ -13,11 +13,6 @@ import { identify, requireUser, requireAdmin, ownerOnly, limit, hashPassword, ve
 import { schemas, settingsSchema, email, password, phone, cartSchema, orderSchema, fail } from './validation.js';
 import { quote, createOrder, updateOrder, allowedTransitions, activeBundle } from './commerce.js';
 
-const optimizeCloudinaryImage = async (buffer) => {
- const levels=[[1000,76],[900,66],[800,60],[700,55],[600,50],[480,45]];let output;
- for(const [size,quality] of levels){output=await sharp(buffer,{limitInputPixels:40e6}).rotate().resize(size,size,{fit:'inside',withoutEnlargement:true}).webp({quality,effort:6,smartSubsample:true}).toBuffer();if(output.length<=100*1024)return output;}
- return output;
-};
 import { sendOrderConfirmation } from './email.js';
 
 seed();
@@ -26,10 +21,15 @@ app.use((req,res,next)=>{const send=res.json;res.json=function(body){flush().the
 const emailKey=crypto.createHash('sha256').update(process.env.JWT_SECRET||'beauty-baby-email-settings-key').digest();
 const encryptEmailSecret=value=>{if(!value)return '';const iv=crypto.randomBytes(12);const cipher=crypto.createCipheriv('aes-256-gcm',emailKey,iv);const encrypted=Buffer.concat([cipher.update(String(value),'utf8'),cipher.final()]);return `enc:${iv.toString('base64')}:${cipher.getAuthTag().toString('base64')}:${encrypted.toString('base64')}`;};
 const decryptEmailSecret=value=>{if(!value)return process.env.GMAIL_APP_PASSWORD||process.env.SMTP_PASSWORD||'';if(!String(value).startsWith('enc:'))return String(value);try{const[,iv,tag,data]=String(value).split(':');const decipher=crypto.createDecipheriv('aes-256-gcm',emailKey,Buffer.from(iv,'base64'));decipher.setAuthTag(Buffer.from(tag,'base64'));return Buffer.concat([decipher.update(Buffer.from(data,'base64')),decipher.final()]).toString('utf8');}catch{return '';}};
-const cloudinaryCredentialsConfigured=cloudinarySettings=>Boolean(cloudinarySettings?.apiKey&&cloudinarySettings?.apiSecret)||Boolean(process.env.CLOUDINARY_API_KEY&&process.env.CLOUDINARY_API_SECRET);
-const hideCloudinaryCredentials=value=>{const cloudinarySettings=value.integrations?.cloudinary;if(cloudinarySettings)value.integrations={...value.integrations,cloudinary:{...cloudinarySettings,credentialsConfigured:cloudinaryCredentialsConfigured(cloudinarySettings),apiKey:'',apiSecret:''}};return value;};
-const publicStoreSettings=()=>{const value=hideCloudinaryCredentials({...settings()});if(value.emailSettings){value.emailSettings={...value.emailSettings,credentialsConfigured:Boolean(value.emailSettings.smtpUser||value.emailSettings.smtpPassword)};delete value.emailSettings.smtpUser;delete value.emailSettings.smtpPassword;}return value;};
-const adminStoreSettings=()=>{const value=hideCloudinaryCredentials({...settings()});const emailSettings=value.emailSettings||{};value.emailSettings={...emailSettings,smtpUser:emailSettings.smtpUser||process.env.GMAIL_USER||process.env.SMTP_USER||'',smtpPassword:decryptEmailSecret(emailSettings.smtpPassword),credentialsConfigured:Boolean(emailSettings.smtpPassword||process.env.GMAIL_APP_PASSWORD||process.env.SMTP_PASSWORD)};return value;};
+const withoutUploadCredentials = value => {
+  if (value.integrations) {
+    value.integrations = { ...value.integrations };
+    delete value.integrations.cloudinary;
+  }
+  return value;
+};
+const publicStoreSettings=()=>{const value=withoutUploadCredentials({...settings()});if(value.emailSettings){value.emailSettings={...value.emailSettings,credentialsConfigured:Boolean(value.emailSettings.smtpUser||value.emailSettings.smtpPassword)};delete value.emailSettings.smtpUser;delete value.emailSettings.smtpPassword;}return value;};
+const adminStoreSettings=()=>{const value=withoutUploadCredentials({...settings()});const emailSettings=value.emailSettings||{};value.emailSettings={...emailSettings,smtpUser:emailSettings.smtpUser||process.env.GMAIL_USER||process.env.SMTP_USER||'',smtpPassword:decryptEmailSecret(emailSettings.smtpPassword),credentialsConfigured:Boolean(emailSettings.smtpPassword||process.env.GMAIL_APP_PASSWORD||process.env.SMTP_PASSWORD)};return value;};
 const uploads=path.resolve(process.env.UPLOAD_DIR||'uploads'); mkdirSync(uploads,{recursive:true});
 app.disable('x-powered-by');
 app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],scriptSrc:["'self'",'https://www.googletagmanager.com','https://connect.facebook.net'],styleSrc:["'self'","'unsafe-inline'",'https://fonts.googleapis.com'],fontSrc:["'self'",'https://fonts.gstatic.com'],imgSrc:["'self'",'data:','https:','http:'],connectSrc:["'self'",'https://www.google-analytics.com','https://analytics.google.com','https://www.facebook.com'],upgradeInsecureRequests:process.env.NODE_ENV==='production'?[]:null}},crossOriginEmbedderPolicy:false}));
@@ -45,6 +45,7 @@ app.use('/api',(req,res,next)=>{
  }
  next();
 });
+app.get('/api/media/:id', serveMedia);
 app.use('/api',identify);
 app.get('/api/health',(req,res)=>res.json({status:'ok',store:'Beauty & baby',database:'connected'}));
 const safeProduct=p=>{const reviews=all('reviews').filter(r=>r.productId===p.id&&r.approved);return {...p,rating:reviews.length?Number((reviews.reduce((s,r)=>s+r.rating,0)/reviews.length).toFixed(1)):null,reviewCount:reviews.length};};
@@ -121,7 +122,7 @@ admin.get('/newsletter',(req,res)=>res.json({items:all('newsletter')}));
 admin.delete('/newsletter/:id',(req,res)=>{remove('newsletter',req.params.id);audit(req.user,'subscriber.deleted',req.params.id);res.json({success:true});});
 admin.get('/audit',ownerOnly,(req,res)=>res.json({items:all('audit').slice(0,500)}));
 admin.get('/settings',(req,res)=>{const value=adminStoreSettings();if(req.user.role==='ad_manager')value.integrations={googleAnalytics:value.integrations?.googleAnalytics,facebookPixel:value.integrations?.facebookPixel};res.json({settings:value});});
-admin.put('/settings',(req,res)=>{const previous=settings();if(req.user.role==='ad_manager'){const integrations={...previous.integrations,googleAnalytics:req.body?.integrations?.googleAnalytics||previous.integrations?.googleAnalytics,facebookPixel:req.body?.integrations?.facebookPixel||previous.integrations?.facebookPixel};const v=settingsSchema.parse({...previous,integrations});put('settings',{...previous,integrations:v.integrations,id:'store'});audit(req.user,'settings.updated','Marketing integrations');const value=adminStoreSettings();value.integrations={googleAnalytics:value.integrations?.googleAnalytics,facebookPixel:value.integrations?.facebookPixel};return res.json({settings:value});}const v=settingsSchema.parse(req.body);const emailSettings={...v.emailSettings,smtpUser:v.emailSettings.smtpUser||previous?.emailSettings?.smtpUser||'',smtpPassword:v.emailSettings.smtpPassword?encryptEmailSecret(v.emailSettings.smtpPassword):(previous?.emailSettings?.smtpPassword||'')};const previousCloudinary=previous?.integrations?.cloudinary||{};const cloudinarySettings={...v.integrations.cloudinary,apiKey:v.integrations.cloudinary.apiKey||previousCloudinary.apiKey||process.env.CLOUDINARY_API_KEY||'',apiSecret:v.integrations.cloudinary.apiSecret?encryptEmailSecret(v.integrations.cloudinary.apiSecret):(previousCloudinary.apiSecret||process.env.CLOUDINARY_API_SECRET||'')};put('settings',{...v,integrations:{...v.integrations,cloudinary:cloudinarySettings},emailSettings,id:'store'});audit(req.user,'settings.updated','Store configuration');res.json({settings:adminStoreSettings()});});
+admin.put('/settings',(req,res)=>{const previous=settings();if(req.user.role==='ad_manager'){const integrations={...previous.integrations,googleAnalytics:req.body?.integrations?.googleAnalytics||previous.integrations?.googleAnalytics,facebookPixel:req.body?.integrations?.facebookPixel||previous.integrations?.facebookPixel};const v=settingsSchema.parse({...previous,integrations});put('settings',{...previous,integrations:{...previous.integrations,...v.integrations},id:'store'});audit(req.user,'settings.updated','Marketing integrations');const value=adminStoreSettings();value.integrations={googleAnalytics:value.integrations?.googleAnalytics,facebookPixel:value.integrations?.facebookPixel};return res.json({settings:value});}const v=settingsSchema.parse(req.body);const emailSettings={...v.emailSettings,smtpUser:v.emailSettings.smtpUser||previous?.emailSettings?.smtpUser||'',smtpPassword:v.emailSettings.smtpPassword?encryptEmailSecret(v.emailSettings.smtpPassword):(previous?.emailSettings?.smtpPassword||'')};const legacy = previous.integrations?.cloudinary;put('settings',{...v,integrations:{...v.integrations,...(legacy ? {cloudinary:{...legacy,enabled:false}} : {})},emailSettings,id:'store'});audit(req.user,'settings.updated','Store configuration');res.json({settings:adminStoreSettings()});});
 admin.get('/staff',ownerOnly,(req,res)=>res.json({items:all('users').filter(u=>u.role!=='customer').map(u=>({...publicUser(u),active:u.active}))}));
 admin.post('/staff',ownerOnly,(req,res)=>{const v=z.object({name:z.string().trim().min(2).max(120),email,password,role:z.enum(['admin','ad_manager','store_manager'])}).parse(req.body);if(all('users').some(u=>u.email===v.email))fail('Email already in use.');const u=put('users',{...v,password:hashPassword(v.password),active:true});audit(req.user,'staff.created',u.email);res.status(201).json({item:publicUser(u)});});
 admin.patch('/staff/:id',ownerOnly,(req,res)=>{const u=get('users',req.params.id);if(!u||u.role==='customer'||u.id===req.user.id)fail('This account cannot be modified.');const v=z.object({active:z.boolean(),role:z.enum(['admin','ad_manager','store_manager'])}).parse(req.body);put('users',{...u,...v});deleteUserSessions(u.id);audit(req.user,'staff.updated',u.email);res.json({success:true});});
@@ -156,10 +157,9 @@ admin.post('/upload', upload.single('file'), async (req, res) => {
  const banner = uploadType === 'banner';
  if (!branding && !banner && file.size > 8 * 1024 * 1024) fail('Choose a file up to 8 MB.');
  let output;
- let extension = 'webp';
+ let contentType = 'image/webp';
  if (branding) {
-   const mime = await brandingType(file.buffer);
-   extension = mime === 'image/x-icon' ? 'ico' : mime.split('/')[1];
+   contentType = await brandingType(file.buffer);
    output = file.buffer;
  } else {
    const side = banner ? 3840 : 2000;
@@ -169,29 +169,11 @@ admin.post('/upload', upload.single('file'), async (req, res) => {
        .webp({ quality: banner ? 94 : 85, smartSubsample: banner }).toBuffer();
    } catch { fail('Upload a valid PNG, JPEG, GIF or WebP image.'); }
  }
- // Preserve the exact branding bytes, independent of Cloudinary upload presets.
- const integration = settings()?.integrations?.cloudinary || {};
- const cloudName = integration.cloudName || process.env.CLOUDINARY_CLOUD_NAME;
- const apiKey = integration.apiKey || process.env.CLOUDINARY_API_KEY;
- const apiSecret = integration.apiSecret ? decryptEmailSecret(integration.apiSecret) : process.env.CLOUDINARY_API_SECRET;
- if (!branding && integration.enabled && cloudName && apiKey && apiSecret && cloudName !== 'demo') {
-   const cloudinaryOutput = banner ? output : await optimizeCloudinaryImage(file.buffer);
-   cloudinary.config({ cloud_name: cloudName, api_key: apiKey, api_secret: apiSecret });
-   const options = { folder: integration.folder || 'beauty-baby', resource_type: 'image' };
-   if (!banner && integration.uploadPreset) options.upload_preset = integration.uploadPreset;
-   const result = await new Promise((resolve, reject) => {
-     const stream = cloudinary.uploader.upload_stream(options, (error, value) => error ? reject(error) : resolve(value));
-     stream.end(cloudinaryOutput);
-   });
-   audit(req.user, 'image.uploaded', result.public_id);
-   return res.status(201).json({ url: result.secure_url, publicId: result.public_id });
- }
- const name = uid() + '.' + extension;
- const { writeFile } = await import('node:fs/promises');
- await writeFile(path.join(uploads, name), output);
- audit(req.user, 'image.uploaded', name);
- res.status(201).json({ url: '/uploads/' + name });
+ const result = await storeMedia(output, contentType);
+ audit(req.user, 'image.uploaded', result.publicId);
+ res.status(201).json(result);
 });
+
 function validateReferences(kind,v,id) {
  if(['categories','brands','pages'].includes(kind)&&all(kind).some(r=>r.id!==id&&r.slug===v.slug))fail('This URL slug is already in use.');
  if(kind==='categories'&&v.parentId){const parent=get('categories',v.parentId);if(!parent||parent.parentId||v.parentId===id)fail('Choose a top-level parent category.');if(all('categories').some(c=>c.parentId===id))fail('A category with children cannot become a subcategory.');}
